@@ -1019,3 +1019,46 @@ func TestClientDialUDP(t *testing.T) {
 		t.Fatalf("client got %q, want %q", buf[:n], reply)
 	}
 }
+
+func TestClientSingleUse(t *testing.T) {
+	c, fake, _, states := fakeConnect(t, nil)
+	fake.dialErr = errors.New("something went wrong")
+
+	if err := c.Connect(context.Background()); err == nil {
+		t.Fatal("first Connect succeeded, wanted error")
+	}
+	wantStates(t, states, StateConnecting, StateErrored)
+
+	if err := c.Connect(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("second Connect err: %v, want ErrClosed", err)
+	}
+
+	select {
+	case ev := <-states:
+		t.Errorf("second Connect changed state to: %v", ev.state)
+	default:
+	}
+}
+
+func TestClientSendAfterWriterFail(t *testing.T) {
+	c, _, _ := pipeClient(t, nil)
+
+	c.mu.Lock()
+	conn, w := c.conn, c.writer
+	c.mu.Unlock()
+
+	conn.SetWriteDeadline(time.Now().Add(-time.Second))
+
+	if err := c.Send(Message{Topic: "t"}); err != nil {
+		t.Fatalf("first Send err = %v, want nil (frame queued)", err)
+	}
+	select {
+	case <-w.Done():
+	case <-time.After(time.Second):
+		t.Fatal("writer did not exit after write failure")
+	}
+
+	if err := c.Send(Message{Topic: "t"}); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("Send err = %v, want ErrNotConnected", err)
+	}
+}
