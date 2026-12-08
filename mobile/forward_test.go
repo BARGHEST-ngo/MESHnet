@@ -4,7 +4,9 @@
 package meshnetmobile
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -179,10 +181,10 @@ func TestDropOversize(t *testing.T) {
 	}
 }
 
-// pipeDialer hands the far end of each TCP flow to the test
 type pipeDialer struct {
 	dsts  chan netip.AddrPort
 	conns chan net.Conn
+	udp   meshnet.PacketConn
 }
 
 func newPipeDialer() *pipeDialer {
@@ -196,16 +198,16 @@ func (d *pipeDialer) DialTCP(_ context.Context, dst netip.AddrPort) (net.Conn, e
 	return device, nil
 }
 
-func (d *pipeDialer) DialUDP(context.Context, netip.AddrPort) (meshnet.PacketConn, error) {
-	return nil, errors.New("not used")
+func (d *pipeDialer) DialUDP(_ context.Context, dst netip.AddrPort) (meshnet.PacketConn, error) {
+	d.dsts <- dst
+	return d.udp, nil
 }
 
-// startDevice runs a forwarder with d, and returns a stack that plays an app
-// on the phone, sending through the forwarder's TUN
-func startDevice(t *testing.T, d dialer) *stack.Stack {
+// startDevice runs a forwarder with d, returns a stack that plays an app on the phone
+func startDevice(t *testing.T, d dialer, capture io.Writer) (*forwarder, *stack.Stack) {
 	t.Helper()
 	fd, peer := tunPair(t)
-	f, err := newForwarder(fd, forwardMTU, d, nil)
+	f, err := newForwarder(fd, forwardMTU, d, capture)
 	if err != nil {
 		t.Fatalf("newForwarder: %v", err)
 	}
@@ -226,12 +228,12 @@ func startDevice(t *testing.T, d dialer) *stack.Stack {
 		AddressWithPrefix: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}).WithPrefix(),
 	}, stack.AddressProperties{})
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
-	return s
+	return f, s
 }
 
 func TestForwarderTCP(t *testing.T) {
 	d := newPipeDialer()
-	dev := startDevice(t, d)
+	_, dev := startDevice(t, d, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -256,5 +258,202 @@ func TestForwarderTCP(t *testing.T) {
 	remote.Write([]byte("pong"))
 	if _, err := io.ReadFull(app, buf); err != nil || string(buf) != "pong" {
 		t.Fatalf("app got %q, %v", buf, err)
+	}
+}
+
+func TestForwarderUDP(t *testing.T) {
+	out, remote := udpPair(t)
+	d := newPipeDialer()
+	d.udp = out
+	_, dev := startDevice(t, d, nil)
+
+	dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 53}
+	app, err := gonet.DialUDP(dev, nil, &dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("device dial: %v", err)
+	}
+	defer app.Close()
+	app.SetDeadline(time.Now().Add(5 * time.Second))
+	remote.SetDeadline(time.Now().Add(5 * time.Second))
+
+	app.Write([]byte("ping"))
+	buf := make([]byte, 16)
+	n, from, err := remote.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("remote got %q, %v", buf[:n], err)
+	}
+	if got := <-d.dsts; got != netip.MustParseAddrPort("192.0.2.1:53") {
+		t.Fatalf("dialed %v, want 192.0.2.1:53", got)
+	}
+
+	remote.WriteTo([]byte("pong"), from)
+	n, err = app.Read(buf)
+	if err != nil || string(buf[:n]) != "pong" {
+		t.Fatalf("app got %q, %v", buf[:n], err)
+	}
+}
+
+// failDialer refuses every flow, recording the destination
+type failDialer struct{ dsts chan netip.AddrPort }
+
+func (d failDialer) DialTCP(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+	d.dsts <- dst
+	return nil, errors.New("dial failed")
+}
+
+func (d failDialer) DialUDP(_ context.Context, dst netip.AddrPort) (meshnet.PacketConn, error) {
+	d.dsts <- dst
+	return nil, errors.New("dial failed")
+}
+
+func TestForwarderTCPDialFails(t *testing.T) {
+	d := failDialer{dsts: make(chan netip.AddrPort, 1)}
+	_, dev := startDevice(t, d, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 80}
+	_, err := gonet.DialContextTCP(ctx, dev, dst, ipv4.ProtocolNumber)
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("device dial err = %v, want refused (ctx %v)", err, ctx.Err())
+	}
+	<-d.dsts
+}
+
+func TestForwarderUDPDialFails(t *testing.T) {
+	d := failDialer{dsts: make(chan netip.AddrPort, 1)}
+	_, dev := startDevice(t, d, nil)
+
+	dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 53}
+	app, err := gonet.DialUDP(dev, nil, &dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("device dial: %v", err)
+	}
+	defer app.Close()
+
+	app.Write([]byte("ping"))
+	select {
+	case <-d.dsts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwarder never dialed")
+	}
+}
+
+func TestForwarderStopClosesFlows(t *testing.T) {
+	out, _ := udpPair(t)
+	udpClosed := make(chan struct{})
+	d := newPipeDialer()
+	d.udp = notifyClose{out, udpClosed}
+	f, dev := startDevice(t, d, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tcpDst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 80}
+	app, err := gonet.DialContextTCP(ctx, dev, tcpDst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("device dial tcp: %v", err)
+	}
+	defer app.Close()
+	<-d.dsts
+	remote := <-d.conns
+	defer remote.Close()
+
+	udpDst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 53}
+	appUDP, err := gonet.DialUDP(dev, nil, &udpDst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("device dial udp: %v", err)
+	}
+	defer appUDP.Close()
+	appUDP.Write([]byte("ping"))
+	<-d.dsts
+
+	f.stop()
+
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := remote.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("tcp flow after stop: read err = %v, want EOF", err)
+	}
+	select {
+	case <-udpClosed:
+	case <-time.After(5 * time.Second):
+		t.Error("udp flow not closed after stop")
+	}
+}
+
+// notifyClose closes ch when the conn is closed
+type notifyClose struct {
+	meshnet.PacketConn
+	ch chan struct{}
+}
+
+func (c notifyClose) Close() error {
+	close(c.ch)
+	return c.PacketConn.Close()
+}
+
+type bufferCloser struct{ bytes.Buffer }
+
+func (*bufferCloser) Close() error { return nil }
+
+func TestForwarderCapture(t *testing.T) {
+	file := &bufferCloser{}
+	cw := newCaptureWriter(file)
+	d := newPipeDialer()
+	f, dev := startDevice(t, d, cw)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), Port: 80}
+	app, err := gonet.DialContextTCP(ctx, dev, dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("device dial: %v", err)
+	}
+	defer app.Close()
+	<-d.dsts
+	remote := <-d.conns
+	defer remote.Close()
+
+	buf := make([]byte, 4)
+	app.Write([]byte("ping"))
+	io.ReadFull(remote, buf)
+	remote.Write([]byte("pong"))
+	io.ReadFull(app, buf)
+
+	f.stop()
+	if err := cw.Close(); err != nil {
+		t.Fatalf("capture close: %v", err)
+	}
+
+	b := file.Bytes()
+	if len(b) < 24 {
+		t.Fatalf("capture is %d bytes, want a pcap header", len(b))
+	}
+
+	const pcapSignature = 0xa1b2c3d4
+	if sig := binary.LittleEndian.Uint32(b[0:4]); sig != pcapSignature {
+		t.Fatalf("magic = %#x, want 0xa1b2c3d4", sig)
+	}
+
+	if link := binary.LittleEndian.Uint32(b[20:24]); link != 101 {
+		t.Fatalf("link type = %d, want 101 (LINKTYPE_RAW)", link)
+	}
+
+	var sawPing, sawPong bool
+	for rest := b[24:]; len(rest) > 0; {
+		if len(rest) < 16 {
+			t.Fatalf("truncated record header: %d bytes left", len(rest))
+		}
+		n := int(binary.LittleEndian.Uint32(rest[8:12]))
+		if len(rest) < 16+n {
+			t.Fatalf("record wants %d bytes, %d left", n, len(rest)-16)
+		}
+		pkt := rest[16 : 16+n]
+		sawPing = sawPing || bytes.Contains(pkt, []byte("ping"))
+		sawPong = sawPong || bytes.Contains(pkt, []byte("pong"))
+		rest = rest[16+n:]
+	}
+
+	if !sawPing || !sawPong {
+		t.Errorf("capture has ping=%v pong=%v, want both directions", sawPing, sawPong)
 	}
 }
