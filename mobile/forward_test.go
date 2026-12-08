@@ -28,6 +28,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
+const pcapSignature = 0xa1b2c3d4
+
 // tunPair stands in for the VPN: fd goes to the forwarder, peer is the other end
 func tunPair(t *testing.T) (fd int, peer *os.File) {
 	t.Helper()
@@ -429,7 +431,6 @@ func TestForwarderCapture(t *testing.T) {
 		t.Fatalf("capture is %d bytes, want a pcap header", len(b))
 	}
 
-	const pcapSignature = 0xa1b2c3d4
 	if sig := binary.LittleEndian.Uint32(b[0:4]); sig != pcapSignature {
 		t.Fatalf("magic = %#x, want 0xa1b2c3d4", sig)
 	}
