@@ -38,12 +38,15 @@ func (localDialer) DialUDP(ctx context.Context, dst netip.AddrPort) (meshnet.Pac
 	return pc, nil
 }
 
+// LocalForwarder forwards traffic from the device without a MESHnet connection
+// Can write every packet to a pcap file.
 type LocalForwarder struct {
 	fwd      *forwarder
 	capture  *captureWriter // nil when not capturing
 	stopOnce sync.Once
 }
 
+// StartLocalForwarding forwards the TCP and UDP from tunFd directly to their destinations.
 func StartLocalForwarding(tunFd, captureFd int) (*LocalForwarder, error) {
 	var cw *captureWriter
 	var capture io.Writer
@@ -62,6 +65,7 @@ func StartLocalForwarding(tunFd, captureFd int) (*LocalForwarder, error) {
 	return &LocalForwarder{fwd: f, capture: cw}, nil
 }
 
+// Stop ends forwarding, then flushes and closes the capture file.
 func (l *LocalForwarder) Stop() {
 	l.stopOnce.Do(func() {
 		l.fwd.stop()
@@ -71,6 +75,7 @@ func (l *LocalForwarder) Stop() {
 	})
 }
 
+// CaptureErr reports why capture stopped early, or "" if it didn't.
 func (l *LocalForwarder) CaptureErr() string {
 	if l.capture == nil {
 		return ""
