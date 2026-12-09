@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -80,7 +81,7 @@ type dialer interface {
 	DialUDP(ctx context.Context, dst netip.AddrPort) (meshnet.PacketConn, error)
 }
 
-func newForwarder(fd int, mtu uint32, d dialer) (*forwarder, error) {
+func newForwarder(fd int, mtu uint32, d dialer, capture io.Writer) (*forwarder, error) {
 	tunFile := os.NewFile(uintptr(fd), "tun")
 	ep, err := fdbased.New(&fdbased.Options{
 		FDs:            []int{fd},
@@ -92,13 +93,23 @@ func newForwarder(fd int, mtu uint32, d dialer) (*forwarder, error) {
 		return nil, fmt.Errorf("meshnetmobile: new fd endoint: %w", err)
 	}
 
+	var link stack.LinkEndpoint = ep
+	if capture != nil {
+		sn, err := sniffer.NewWithWriter(ep, capture, mtu)
+		if err != nil {
+			tunFile.Close()
+			return nil, fmt.Errorf("meshnetmobile: capture: %w", err)
+		}
+		link = sn
+	}
+
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 
 	// Create disabled
-	if err := s.CreateNICWithOptions(1, ep, stack.NICOptions{Disabled: true}); err != nil {
+	if err := s.CreateNICWithOptions(1, link, stack.NICOptions{Disabled: true}); err != nil {
 		tunFile.Close()
 		s.Close()
 		return nil, fmt.Errorf("meshnetmobile: createNIC: %v", err)
@@ -138,6 +149,8 @@ func newForwarder(fd int, mtu uint32, d dialer) (*forwarder, error) {
 
 	// Now start reading packets
 	if err := s.EnableNIC(1); err != nil {
+		tunFile.Close()
+		s.Close()
 		return nil, fmt.Errorf("meshnetmobile: enableNIC: %v", err)
 	}
 	return f, nil
@@ -254,7 +267,7 @@ func (c *Client) StartForwarding(fd int) error {
 		syscall.Close(fd)
 		return meshnet.ErrNotConnected
 	}
-	f, err := newForwarder(fd, forwardMTU, c.c)
+	f, err := newForwarder(fd, forwardMTU, c.c, nil)
 	if err != nil {
 		return err
 	}
